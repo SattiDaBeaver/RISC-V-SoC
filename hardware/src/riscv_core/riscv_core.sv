@@ -38,6 +38,18 @@ module riscv_core #(
         PC_4
     } pc_sel_t;
 
+    typedef enum logic[1:0] { 
+        ALUA_RS1_DATA,
+        ALUA_PC,
+        ALUA_ZERO
+    } alu_a_sel_t;
+
+    typedef enum logic[1:0] { 
+        ALUB_RS2_DATA,
+        ALUB_IMM_EXT,
+        ALUB_4
+    } alu_b_sel_t;
+
     // Instruction Operation 
     typedef enum logic[7:0] {
         INSTR_NULL,
@@ -112,6 +124,41 @@ module riscv_core #(
         TYPE_R
     } instr_type_t;
 
+    // ALU Operation
+    typedef enum logic[4:0] { 
+        ALU_NULL, // no operation
+        
+        // Arithmetic operations
+        ALU_ADD, 
+        ALU_SUB, 
+        
+        // Logical operations
+        ALU_OR,
+        ALU_XOR,
+        ALU_AND,
+        ALU_SLL,    // shift left logic
+        ALU_SRL,    // shift right logic
+        ALU_SRA,    // shift right arithmetic
+
+        // Set operations
+        ALU_SLT,    // set if less than
+        ALU_SLTU    // set if less than unsigned
+    } alu_op_t;
+
+    // Branch Operation
+    typedef enum logic[2:0] { 
+        BRANCH_NULL,
+
+        BRANCH_BEQ,    // branch if equal
+        BRANCH_BNE,    // branch if NOT equal
+        BRANCH_BLT,    // branch if less than
+        BRANCH_BGE,    // branch if greater than or equal
+        BRANCH_BLTU,   // branch if less than unsigned
+        BRANCH_BGEU,   // branch if greater than or equal unsigned
+
+        BRANCH_ALWAYS
+    } branch_op_t;
+
     // State Transition Registers
     typedef struct packed {
         logic [31:0] pc;
@@ -122,8 +169,10 @@ module riscv_core #(
         logic [31:0] pc;
         logic [31:0] rs1_data;
         logic [31:0] rs2_data;
-        instr_type_t instruction_type;
-        instr_op_t   instruction_op;
+        alu_a_sel_t  alu_a_sel;
+        alu_b_sel_t  alu_b_sel;
+        alu_op_t     alu_op;
+        branch_op_t  branch_op;
         logic [31:0] immediate_ext;
         logic [4:0]  rd_addr;
     } id_ex_reg_t;
@@ -171,6 +220,9 @@ module riscv_core #(
     instr_op_t      instruction_op;
     logic [31:0]    immediate_ext;
 
+    alu_op_t        alu_op;
+    branch_op_t     branch_op;
+
     // RegFile
     logic [31:0]    reg_file [0:31];
 
@@ -186,6 +238,13 @@ module riscv_core #(
 
     // EX Wires
     logic [31:0]    alu_result;
+    logic [31:0]    alu_a_data;
+    logic [31:0]    alu_b_data;
+
+    alu_a_sel_t     alu_a_sel;
+    alu_b_sel_t     alu_b_sel;
+
+    logic           branch_taken;
 
     //---------------------------------------
     // State Machine Logic
@@ -237,7 +296,7 @@ module riscv_core #(
     //---------------------------------------
     // Instruction Fetch Logic
     //---------------------------------------
-    assign branch_result = alu_result;
+    assign branch_result = {alu_result[31:1], 1'b0};
 
     always_comb begin : pc_mux
         case (pc_sel) 
@@ -410,6 +469,92 @@ module riscv_core #(
         endcase
     end
 
+    // ALU Mux Control Signal
+    always_comb begin : alu_src_sel_decode
+        alu_a_sel = ALUA_RS1_DATA;
+        alu_b_sel = ALUB_RS2_DATA;
+
+        case (instruction_type)
+            TYPE_R: begin
+                alu_a_sel = ALUA_RS1_DATA;
+                alu_b_sel = ALUB_RS2_DATA;
+            end
+
+            TYPE_I: begin
+                // Covers ALU-I, Loads, and JALR (rs1 + imm)
+                alu_a_sel = ALUA_RS1_DATA;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+
+            TYPE_S: begin
+                // Address = rs1 + imm
+                alu_a_sel = ALUA_RS1_DATA;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+
+            TYPE_B: begin
+                // Branch target = pc + imm
+                alu_a_sel = ALUA_PC;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+
+            TYPE_J: begin
+                // JAL target = pc + imm
+                alu_a_sel = ALUA_PC;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+
+            TYPE_U: begin
+                // LUI = 0 + imm, AUIPC = pc + imm
+                alu_a_sel = (instruction_op == INSTR_LUI) ? ALUA_ZERO : ALUA_PC;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+
+            default: begin
+                alu_a_sel = ALUA_ZERO;
+                alu_b_sel = ALUB_IMM_EXT;
+            end
+        endcase
+    end
+
+    // ALU Operation Control Signal
+    always_comb begin : alu_op_decode
+        alu_op = ALU_ADD;
+
+        case (instruction_op)
+            INSTR_SUB:                  alu_op = ALU_SUB;
+            INSTR_OR,   INSTR_ORI:      alu_op = ALU_OR;
+            INSTR_XOR,  INSTR_XORI:     alu_op = ALU_XOR;
+            INSTR_AND,  INSTR_ANDI:     alu_op = ALU_AND;
+            INSTR_SLL,  INSTR_SLLI:     alu_op = ALU_SLL;
+            INSTR_SRL,  INSTR_SRLI:     alu_op = ALU_SRL;
+            INSTR_SRA,  INSTR_SRAI:     alu_op = ALU_SRA;
+            INSTR_SLT,  INSTR_SLTI:     alu_op = ALU_SLT;
+            INSTR_SLTU, INSTR_SLTIU:    alu_op = ALU_SLTU;
+            INSTR_ADD,  INSTR_ADDI, INSTR_LB,   INSTR_LBU,  
+            INSTR_LH, INSTR_LHU,  INSTR_LW, INSTR_SB,   
+            INSTR_SH,   INSTR_SW, INSTR_BEQ,  INSTR_BNE,  
+            INSTR_BLT, INSTR_BGE,  INSTR_BLTU, INSTR_BGEU, 
+            INSTR_JAL,INSTR_JALR, INSTR_AUIPC, INSTR_LUI:
+                        alu_op = ALU_ADD;
+            default:    alu_op = ALU_NULL;
+        endcase
+    end
+
+    // Branch Operation Control Signal
+    always_comb begin : branch_op_decode
+        case (instruction_op)
+            INSTR_BEQ:              branch_op = BRANCH_BEQ;
+            INSTR_BNE:              branch_op = BRANCH_BNE;
+            INSTR_BLT:              branch_op = BRANCH_BLT;
+            INSTR_BGE:              branch_op = BRANCH_BGE;
+            INSTR_BLTU:             branch_op = BRANCH_BLTU;
+            INSTR_BGEU:             branch_op = BRANCH_BGEU;
+            INSTR_JAL, INSTR_JALR:  branch_op = BRANCH_ALWAYS;
+            default:                branch_op = BRANCH_NULL;
+        endcase
+    end
+
     // Register File (maybe make this a separate module)
     always_ff @(posedge clk) begin : register_file_reg
         if (rf_wren && (rd_addr != 5'b0)) begin
@@ -429,10 +574,80 @@ module riscv_core #(
             id_ex.pc                <= if_id.pc;
             id_ex.rs1_data          <= rs1_data;
             id_ex.rs2_data          <= rs2_data;
-            id_ex.instruction_type  <= instruction_type;
-            id_ex.instruction_op    <= instruction_op;
+            id_ex.alu_a_sel         <= alu_a_sel;
+            id_ex.alu_b_sel         <= alu_b_sel;
+            id_ex.alu_op            <= alu_op;
+            id_ex.branch_op         <= branch_op;
             id_ex.immediate_ext     <= immediate_ext;
             id_ex.rd_addr           <= rd_addr;
         end
     end
+
+    //---------------------------------------
+    // Execute Logic
+    //---------------------------------------
+
+    always_comb begin : src_a_mux
+        case (id_ex.alu_a_sel)
+            ALUA_RS1_DATA: begin
+                alu_a_data = id_ex.rs1_data;
+            end
+            ALUA_PC: begin
+                alu_a_data = id_ex.pc;
+            end
+            ALUA_ZERO: begin
+                alu_a_data = 32'b0;
+            end
+            default: begin
+                alu_a_data = 32'b0;
+            end
+        endcase
+    end
+
+    always_comb begin : src_b_mux
+        case (id_ex.alu_b_sel)
+            ALUB_RS2_DATA: begin
+                alu_b_data = id_ex.rs2_data;
+            end
+            ALUB_IMM_EXT: begin
+                alu_b_data = id_ex.immediate_ext;
+            end
+            ALUB_4: begin
+                alu_b_data = 32'd4;
+            end
+            default: begin
+                alu_b_data = 32'b0;
+            end
+        endcase
+    end
+
+    always_comb begin : arithmetic_logic_unit
+        case (id_ex.alu_op)
+            ALU_ADD:  alu_result = alu_a_data + alu_b_data;
+            ALU_SUB:  alu_result = alu_a_data - alu_b_data;
+            ALU_OR:   alu_result = alu_a_data | alu_b_data;
+            ALU_XOR:  alu_result = alu_a_data ^ alu_b_data;
+            ALU_AND:  alu_result = alu_a_data & alu_b_data;
+            ALU_SLL:  alu_result = alu_a_data << alu_b_data[4:0];
+            ALU_SRL:  alu_result = alu_a_data >> alu_b_data[4:0];
+            ALU_SRA:  alu_result = $unsigned($signed(alu_a_data) >>> alu_b_data[4:0]);
+            ALU_SLT:  alu_result = {31'b0, ($signed(alu_a_data) < $signed(alu_b_data))};
+            ALU_SLTU: alu_result = {31'b0, (alu_a_data < alu_b_data)};
+            default:  alu_result = 32'b0;
+        endcase
+    end
+
+    always_comb begin : branch_compute
+        case (id_ex.branch_op)
+            BRANCH_BEQ:    branch_taken = (id_ex.rs1_data == id_ex.rs2_data);
+            BRANCH_BNE:    branch_taken = (id_ex.rs1_data != id_ex.rs2_data);
+            BRANCH_BLT:    branch_taken = ($signed(id_ex.rs1_data) <  $signed(id_ex.rs2_data));
+            BRANCH_BGE:    branch_taken = ($signed(id_ex.rs1_data) >= $signed(id_ex.rs2_data));
+            BRANCH_BLTU:   branch_taken = (id_ex.rs1_data <  id_ex.rs2_data);
+            BRANCH_BGEU:   branch_taken = (id_ex.rs1_data >= id_ex.rs2_data);
+            BRANCH_ALWAYS: branch_taken = 1'b1;
+            default:       branch_taken = 1'b0;
+        endcase
+    end
+
 endmodule
