@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Verilator / cocotb build artifacts
+sim_build/
+results.xml
+obj_dir/
+
+# Waveforms
+*.fst
+*.fst.hier
+*.vcd
+
+# VS Code / OS
+.DS_Store
