@@ -1,5 +1,7 @@
 module riscv_core #(
+    /* verilator lint_off UNUSEDPARAM */
     parameter ISA = "RV32I",
+    /* verilator lint_on UNUSEDPARAM */
     parameter logic [31:0] RESET_PC = 32'h0000_0000
 ) (
     // Clock and Reset
@@ -28,8 +30,10 @@ module riscv_core #(
     output logic [3:0]  dmem_wstrobe,
 
     // Interrupts
+    /* verilator lint_off UNUSEDSIGNAL */
     input  logic        irq_timer,
     input  logic        irq_ext
+    /* verilator lint_on UNUSEDSIGNAL */
 );
 
     // Enums
@@ -159,6 +163,27 @@ module riscv_core #(
         BRANCH_ALWAYS
     } branch_op_t;
 
+    // Data Memory Operation
+    typedef enum logic[3:0] { 
+        MEM_NONE,
+
+        MEM_LB,
+        MEM_LBU,
+        MEM_LH,
+        MEM_LHU,
+        MEM_LW,
+        MEM_SB,
+        MEM_SH,
+        MEM_SW
+    } mem_op_t;
+
+    // Write Back Mux 
+    typedef enum logic [1:0] { 
+        WB_ALU,
+        WB_MEM,
+        WB_PC4
+    } wb_sel_t;
+
     // State Transition Registers
     typedef struct packed {
         logic [31:0] pc;
@@ -175,7 +200,30 @@ module riscv_core #(
         branch_op_t  branch_op;
         logic [31:0] immediate_ext;
         logic [4:0]  rd_addr;
+        mem_op_t     memory_op;
+        logic        rf_wren;
+        wb_sel_t     wb_sel;
     } id_ex_reg_t;
+
+    typedef struct packed {
+        logic [31:0] pc;
+        logic [31:0] alu_result;
+        logic [4:0]  rd_addr;
+        logic        branch_taken;
+        mem_op_t     memory_op;
+        logic        rf_wren;
+        wb_sel_t     wb_sel;
+        logic [31:0] rs2_data;
+    } ex_mem_reg_t;
+
+    typedef struct packed {
+        logic [31:0] pc;
+        logic [31:0] alu_result;
+        logic [4:0]  rd_addr;
+        logic        rf_wren;
+        wb_sel_t     wb_sel;
+        logic [31:0] mem_rdata;
+    } mem_wb_reg_t;
 
     // State Machine
     typedef enum logic [2:0] { 
@@ -187,12 +235,18 @@ module riscv_core #(
         S_WRITEBACK
     } state_t;
 
+    //=======================================
+    //=======================================
+    //=======================================
+    
     //---------------------------------------
     // Wires
     //---------------------------------------
     // State Transition Registers
-    if_id_reg_t if_id;
-    id_ex_reg_t id_ex;
+    if_id_reg_t  if_id;
+    id_ex_reg_t  id_ex;
+    ex_mem_reg_t ex_mem;
+    mem_wb_reg_t mem_wb;
 
     // FSM Control Signals
     state_t state;
@@ -222,6 +276,9 @@ module riscv_core #(
 
     alu_op_t        alu_op;
     branch_op_t     branch_op;
+    mem_op_t        memory_op;
+    logic           rf_wren_decode;
+    wb_sel_t        wb_sel;
 
     // RegFile
     logic [31:0]    reg_file [0:31];
@@ -246,6 +303,13 @@ module riscv_core #(
 
     logic           branch_taken;
 
+    // MEM Wires
+    logic           is_memory_op;
+
+    //=======================================
+    //=======================================
+    //=======================================
+
     //---------------------------------------
     // State Machine Logic
     //---------------------------------------
@@ -255,13 +319,13 @@ module riscv_core #(
     assign if_id_en = (state == S_FETCH) && imem_ready && imem_valid;
     assign id_ex_en   = (state == S_DECODE);
     assign ex_mem_en = (state == S_EXECUTE);
-    // assign mem_wb_en = (state == S_MEMORY)  && (!is_mem || (dmem_ready && dmem_valid)); // fill in is_mem after finishing MEM state
+    assign mem_wb_en = (state == S_MEMORY)  && (!is_memory_op || (dmem_ready && dmem_valid));
     assign wb_done   = (state == S_WRITEBACK);
     
     always_comb begin : state_machine_comb
         case (state)
             S_IDLE: begin
-                state_next = S_FETCH;
+                state_next = debug_halt ? S_IDLE : S_FETCH;
             end
             S_FETCH: begin
                 state_next = if_id_en ? S_DECODE : S_FETCH;
@@ -276,7 +340,15 @@ module riscv_core #(
                 state_next = mem_wb_en ? S_WRITEBACK : S_MEMORY;
             end
             S_WRITEBACK: begin
-                state_next = wb_done ? S_FETCH : S_WRITEBACK;
+                if (debug_halt) begin
+                    state_next = S_IDLE;
+                end
+                else if (wb_done) begin
+                    state_next = S_FETCH;
+                end
+                else begin
+                    state_next = S_WRITEBACK;
+                end
             end
             default: begin
                 state_next = S_IDLE;
@@ -293,10 +365,16 @@ module riscv_core #(
         end
     end
 
+    // Debugger Ports
+    assign debug_pc = pc;
+    assign debug_halted = (state == S_IDLE);
+
     //---------------------------------------
     // Instruction Fetch Logic
     //---------------------------------------
-    assign branch_result = {alu_result[31:1], 1'b0};
+    assign branch_result = {ex_mem.alu_result[31:1], 1'b0};
+    assign pc_en         = (state == S_WRITEBACK);
+    assign pc_sel        = ex_mem.branch_taken ? PC_BRANCH : PC_4;
 
     always_comb begin : pc_mux
         case (pc_sel) 
@@ -554,16 +632,74 @@ module riscv_core #(
             default:                branch_op = BRANCH_NULL;
         endcase
     end
+    
+    // Memory Operation Decode
+    always_comb begin : memory_op_decode
+        case (instruction_op)
+            INSTR_LB:  memory_op = MEM_LB;
+            INSTR_LBU: memory_op = MEM_LBU;
+            INSTR_LH:  memory_op = MEM_LH;
+            INSTR_LHU: memory_op = MEM_LHU;
+            INSTR_LW:  memory_op = MEM_LW;
+            INSTR_SB:  memory_op = MEM_SB;
+            INSTR_SH:  memory_op = MEM_SH;
+            INSTR_SW:  memory_op = MEM_SW;
+            default:   memory_op = MEM_NONE;
+        endcase
+    end
 
-    // Register File (maybe make this a separate module)
+    // Write Back Mux Decode
+    always_comb begin : wb_control_decode
+        rf_wren_decode  = 1'b0;
+        wb_sel          = WB_ALU;
+
+        case (instruction_type)
+            TYPE_R, TYPE_U: begin
+                rf_wren_decode  = 1'b1;
+                wb_sel          = WB_ALU;
+            end
+
+            TYPE_I: begin
+                if (instruction_op inside {INSTR_LB, INSTR_LBU, INSTR_LH, INSTR_LHU, INSTR_LW}) begin
+                    rf_wren_decode = 1'b1;
+                    wb_sel         = WB_MEM;
+                end else if (instruction_op == INSTR_JALR) begin
+                    rf_wren_decode = 1'b1;
+                    wb_sel         = WB_PC4;
+                end else if (instruction_op inside {INSTR_ECALL, INSTR_EBREAK, INSTR_NULL}) begin
+                    rf_wren_decode = 1'b0;
+                end else begin
+                    rf_wren_decode = 1'b1;
+                    wb_sel         = WB_ALU;
+                end
+            end
+
+            TYPE_J: begin
+                rf_wren_decode = 1'b1;
+                wb_sel         = WB_PC4;
+            end
+
+            TYPE_S, TYPE_B: begin
+                rf_wren_decode = 1'b0;
+            end
+
+            default: begin
+                rf_wren_decode = 1'b0;
+                wb_sel         = WB_ALU;
+            end
+        endcase
+    end
+
+    // Register File (TODO: maybe make this a separate module)
     always_ff @(posedge clk) begin : register_file_reg
-        if (rf_wren && (rd_addr != 5'b0)) begin
-            reg_file[rd_addr] <= rd_data;
+        if (rf_wren && (mem_wb.rd_addr != 5'b0)) begin
+            reg_file[mem_wb.rd_addr] <= rd_data;
         end
     end
     always_comb begin : register_file_comb
         rs1_data = (rs1_addr == 5'b0) ? 32'b0 : reg_file[rs1_addr];
         rs2_data = (rs2_addr == 5'b0) ? 32'b0 : reg_file[rs2_addr];
+        debug_reg_data = (debug_reg_addr == 5'b0) ? 32'b0 : reg_file[debug_reg_addr];
     end
 
     // ID-EX State Transition Register
@@ -580,6 +716,9 @@ module riscv_core #(
             id_ex.branch_op         <= branch_op;
             id_ex.immediate_ext     <= immediate_ext;
             id_ex.rd_addr           <= rd_addr;
+            id_ex.memory_op         <= memory_op;
+            id_ex.rf_wren           <= rf_wren_decode;
+            id_ex.wb_sel            <= wb_sel;
         end
     end
 
@@ -650,4 +789,126 @@ module riscv_core #(
         endcase
     end
 
+    // EX-MEM State Transition Register
+    always_ff @(posedge clk) begin
+        if (sres) begin
+            ex_mem <= '0;
+        end else if (ex_mem_en) begin
+            ex_mem.pc               <= id_ex.pc;
+            ex_mem.alu_result       <= alu_result;
+            ex_mem.rd_addr          <= id_ex.rd_addr;
+            ex_mem.branch_taken     <= branch_taken;
+            ex_mem.memory_op        <= id_ex.memory_op;
+            ex_mem.rf_wren          <= id_ex.rf_wren;
+            ex_mem.wb_sel           <= id_ex.wb_sel;
+            ex_mem.rs2_data         <= id_ex.rs2_data;
+        end
+    end
+
+    //---------------------------------------
+    // Memory Stage Logic
+    //---------------------------------------
+    assign is_memory_op = (ex_mem.memory_op != MEM_NONE);
+
+    // Transaction Signals
+    assign dmem_valid = (state == S_MEMORY) && is_memory_op;
+    assign dmem_addr  = {ex_mem.alu_result[31:2], 2'b00};
+
+    logic [1:0]  byte_offset;
+    logic [31:0] mem_rdata_ext;
+
+    assign byte_offset = ex_mem.alu_result[1:0];
+
+    // Store Logic
+    always_comb begin : dmem_store_logic
+        dmem_wdata   = 32'b0;
+        dmem_wstrobe = 4'b0000; 
+
+        case (ex_mem.memory_op)
+            MEM_SB: begin
+                dmem_wdata   = {4{ex_mem.rs2_data[7:0]}};
+                dmem_wstrobe = 4'b0001 << byte_offset;
+            end
+            MEM_SH: begin
+                dmem_wdata   = {2{ex_mem.rs2_data[15:0]}};
+                dmem_wstrobe = byte_offset[1] ? 4'b1100 : 4'b0011;
+            end
+            MEM_SW: begin
+                dmem_wdata   = ex_mem.rs2_data;
+                dmem_wstrobe = 4'b1111;
+            end
+            default: begin
+                dmem_wdata   = 32'b0;
+                dmem_wstrobe = 4'b0000;
+            end
+        endcase
+    end
+
+    // Load Logic
+    always_comb begin : dmem_load_logic
+        mem_rdata_ext = dmem_rdata;
+
+        case (ex_mem.memory_op)
+            MEM_LB: begin
+                case (byte_offset)
+                    2'b00: mem_rdata_ext = {{24{dmem_rdata[7]}},  dmem_rdata[7:0]};
+                    2'b01: mem_rdata_ext = {{24{dmem_rdata[15]}}, dmem_rdata[15:8]};
+                    2'b10: mem_rdata_ext = {{24{dmem_rdata[23]}}, dmem_rdata[23:16]};
+                    2'b11: mem_rdata_ext = {{24{dmem_rdata[31]}}, dmem_rdata[31:24]};
+                endcase
+            end
+            MEM_LBU: begin
+                case (byte_offset)
+                    2'b00: mem_rdata_ext = {24'b0, dmem_rdata[7:0]};
+                    2'b01: mem_rdata_ext = {24'b0, dmem_rdata[15:8]};
+                    2'b10: mem_rdata_ext = {24'b0, dmem_rdata[23:16]};
+                    2'b11: mem_rdata_ext = {24'b0, dmem_rdata[31:24]};
+                endcase
+            end
+            MEM_LH: begin
+                mem_rdata_ext = byte_offset[1]
+                    ? {{16{dmem_rdata[31]}}, dmem_rdata[31:16]}
+                    : {{16{dmem_rdata[15]}}, dmem_rdata[15:0]};
+            end
+            MEM_LHU: begin
+                mem_rdata_ext = byte_offset[1]
+                    ? {16'b0, dmem_rdata[31:16]}
+                    : {16'b0, dmem_rdata[15:0]};
+            end
+            MEM_LW: begin
+                mem_rdata_ext = dmem_rdata;
+            end
+            default: begin
+                mem_rdata_ext = 32'b0;
+            end
+        endcase
+    end
+
+    // MEM-WB State Transition Register
+    always_ff @(posedge clk) begin
+        if (sres) begin
+            mem_wb <= '0;
+        end else if (mem_wb_en) begin
+            mem_wb.pc               <= ex_mem.pc;
+            mem_wb.alu_result       <= ex_mem.alu_result;
+            mem_wb.rf_wren          <= ex_mem.rf_wren;
+            mem_wb.wb_sel           <= ex_mem.wb_sel;
+            mem_wb.mem_rdata        <= mem_rdata_ext;
+            mem_wb.rd_addr          <= ex_mem.rd_addr;
+        end
+    end
+
+    //---------------------------------------
+    // Write-back Stage Logic
+    //---------------------------------------
+    assign rf_wren = (state == S_WRITEBACK) && mem_wb.rf_wren;
+
+    always_comb begin : wb_mux
+        case (mem_wb.wb_sel)
+            WB_ALU:  rd_data = mem_wb.alu_result;
+            WB_MEM:  rd_data = mem_wb.mem_rdata;
+            WB_PC4:  rd_data = mem_wb.pc + 32'd4;
+            default: rd_data = 32'b0;
+        endcase
+    end
 endmodule
