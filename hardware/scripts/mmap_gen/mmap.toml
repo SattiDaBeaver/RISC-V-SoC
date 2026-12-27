@@ -1,0 +1,40 @@
+[meta]
+module_name = "bus_decoder"
+addr_width  = 32
+data_width  = 32
+
+# Separate instruction port regions
+[[imem]]
+name        = "ibram"
+base        = 0x0000_0000
+size        = 0x4000       # 16 KB (4096 x 32-bit words)
+addr_bits   = 12           # word-addressed: [13:2]
+has_ready   = true
+
+# Data port regions (evaluated in order)
+[[dmem]]
+name        = "dbram"
+base        = 0x0000_0000
+size        = 0x4000      # 16 KB (0x0000 - 0x3FFF)
+addr_bits   = 12          # word-addressed: [13:2]
+data_width  = 32
+wstrb_bits  = 4
+has_ready   = true
+
+[[dmem]]
+name        = "ledr"
+base        = 0x1000_0000
+size        = 4           # 1 word
+addr_bits   = 0           # single register, no address port
+data_width  = 10
+wstrb_bits  = 0
+has_ready   = false       # 0-wait-state MMIO
+
+[[dmem]]
+name        = "hex_seg"
+base        = 0x1001_0000
+size        = 24
+addr_bits   = 3
+data_width  = 7
+wstrb_bits  = 0
+has_ready   = false       # 0-wait-state MMIO
