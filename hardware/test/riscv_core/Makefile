@@ -28,7 +28,7 @@ build:
 build/%.bin: assembly/%.s | build
 	$(AS) $(ASFLAGS) $< -o build/$*.o
 	$(OBJCOPY) -O binary build/$*.o $@
-
+	python3 bin2mif.py $@ build/$*.mif 4096
 # Compile all assembly tests only (no simulation)
 asm: $(ASM_BINS)
 
